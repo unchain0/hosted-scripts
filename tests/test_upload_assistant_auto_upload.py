@@ -3,7 +3,10 @@ import sqlite3
 from contextlib import contextmanager
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +14,7 @@ root = Path(__file__).resolve().parent
 if not (root / "upload_assistant_auto_upload.py").is_file():
     root = root.parent
 sys.path.insert(0, str(root))
-from upload_assistant_auto_upload import build_ua_args, history_status, is_forbidden_source, parse_trackers, read_view, site_check_outcome, store_tracker_result, tracker_result_is_retryable, tracker_urls, validate_qbit_url, view_match
+from upload_assistant_auto_upload import build_ua_args, history_status, is_forbidden_source, parse_trackers, qbit_json, read_view, site_check_outcome, store_tracker_result, tracker_result_is_retryable, tracker_urls, upload_one, validate_qbit_url, view_match
 
 
 @contextmanager
@@ -122,6 +125,65 @@ class UploadAssistantAutoUploadTests(unittest.TestCase):
         self.assertNotIn("AITHER", state)
         store_tracker_result(state, "AITHER", "skipped:dupe")
         self.assertEqual(state["AITHER"], "skipped:dupe")
+
+    def test_qbit_api_does_not_follow_redirects(self):
+        hits = []
+        sink = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+
+        class SinkHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(True)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"[]")
+
+            def log_message(self, *_args):
+                pass
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/target" % sink.server_port)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        sink.RequestHandlerClass = SinkHandler
+        redirect = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in (sink, redirect)]
+        for thread in threads:
+            thread.start()
+        try:
+            try:
+                qbit_json("http://127.0.0.1:%d" % redirect.server_port, "/info")
+            except HTTPError as error:
+                self.assertEqual(error.code, 302)
+                error.close()
+            else:
+                self.fail("qBittorrent API redirect was followed or accepted")
+        finally:
+            for server in (sink, redirect):
+                server.shutdown()
+                server.server_close()
+            for thread in threads:
+                thread.join(timeout=2)
+        self.assertEqual(hits, [])
+
+    def test_upload_run_scrubs_config_if_precheck_raises(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            user_data = root / "state"
+            config = user_data / "data/config.py"
+            config.parent.mkdir(parents=True)
+            config.write_text("config = {}\n")
+            source = root / "source.mkv"
+            source.write_bytes(b"synthetic")
+            runs = root / "runs"
+            with patch("upload_assistant_auto_upload.run_site_check", side_effect=RuntimeError("test failure")):
+                with self.assertRaises(RuntimeError):
+                    upload_one(source, "a" * 40, "AITHER", ua_dir=root / "ua", user_data_dir=user_data, runs_dir=runs, logs_dir=root / "logs", qbit="http://127.0.0.1", dry_run=False)
+            self.assertFalse((runs / ("a" * 12 + "-aither") / "data/config.py").exists())
 
     def test_tracker_lookup_with_empty_tracker_set_fails_closed(self):
         with patch("upload_assistant_auto_upload.qbit_json", return_value=[]):

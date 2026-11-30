@@ -139,9 +139,15 @@ def validate_qbit_url(value: str) -> str:
     return value.rstrip("/")
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, _request, _response, _code, _message, _headers, _new_url):
+        return None
+
+
 def qbit_json(base_url: str, path: str, timeout: int = 15) -> object:
     url = base_url.rstrip("/") + path
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    with opener.open(url, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -302,19 +308,24 @@ def prepare_run(run_dir: Path, user_data_dir: Path) -> Path:
     run_dir.mkdir(mode=0o700)
     data_dir = run_dir / "data"
     data_dir.mkdir(mode=0o700)
-    shutil.copy2(config, data_dir / "config.py")
-    os.chmod(data_dir / "config.py", 0o600)
-    tags = user_data_dir / "data/tags.json"
-    if tags.is_file():
-        shutil.copy2(tags, data_dir / "tags.json")
-        os.chmod(data_dir / "tags.json", 0o600)
-    cookies = user_data_dir / "data/cookies"
-    if cookies.is_dir():
-        copied_cookies = data_dir / "cookies"
-        shutil.copytree(cookies, copied_cookies)
-        os.chmod(copied_cookies, 0o700)
-        for item in copied_cookies.rglob("*"):
-            os.chmod(item, 0o600 if item.is_file() else 0o700)
+    try:
+        shutil.copy2(config, data_dir / "config.py")
+        os.chmod(data_dir / "config.py", 0o600)
+        tags = user_data_dir / "data/tags.json"
+        if tags.is_file():
+            shutil.copy2(tags, data_dir / "tags.json")
+            os.chmod(data_dir / "tags.json", 0o600)
+        cookies = user_data_dir / "data/cookies"
+        if cookies.is_dir():
+            copied_cookies = data_dir / "cookies"
+            shutil.copytree(cookies, copied_cookies)
+            os.chmod(copied_cookies, 0o700)
+            for item in copied_cookies.rglob("*"):
+                os.chmod(item, 0o600 if item.is_file() else 0o700)
+    except Exception:
+        scrub_run_credentials(data_dir)
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
     return data_dir
 
 
@@ -349,21 +360,23 @@ def upload_one(source: Path, torrent_hash: str, tracker: str, *, ua_dir: Path, u
     os.chmod(runs_dir, 0o700)
     run_dir = runs_dir / f"{torrent_hash[:12]}-{tracker.lower()}"
     data_dir = prepare_run(run_dir, user_data_dir)
-    check_log = logs_dir / f"{torrent_hash}-{tracker}-site-check.log"
-    status = run_site_check(source, tracker, ua_dir, run_dir, check_log)
-    if status != "ready":
-        shutil.rmtree(run_dir)
+    try:
+        check_log = logs_dir / f"{torrent_hash}-{tracker}-site-check.log"
+        status = run_site_check(source, tracker, ua_dir, run_dir, check_log)
+        if status != "ready":
+            shutil.rmtree(run_dir)
+            return status
+        if dry_run:
+            shutil.rmtree(run_dir)
+            return "checked:ready"
+        live_log = logs_dir / f"{torrent_hash}-{tracker}-upload.log"
+        status = run_live_upload(source, tracker, ua_dir, run_dir, qbit, live_log)
+        if status == "submitted:client-added":
+            shutil.rmtree(run_dir)
         return status
-    if dry_run:
-        shutil.rmtree(run_dir)
-        return "checked:ready"
-    live_log = logs_dir / f"{torrent_hash}-{tracker}-upload.log"
-    status = run_live_upload(source, tracker, ua_dir, run_dir, qbit, live_log)
-    if status == "submitted:client-added":
-        shutil.rmtree(run_dir)
-    else:
-        scrub_run_credentials(data_dir)
-    return status
+    finally:
+        if run_dir.exists():
+            scrub_run_credentials(data_dir)
 
 
 def required_exclusions() -> list[str]:
