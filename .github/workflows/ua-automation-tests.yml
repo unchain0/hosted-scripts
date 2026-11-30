@@ -1,0 +1,23 @@
+name: UA automation tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - name: Run unit and complexity checks
+        run: python -m unittest discover -s tests -v
+      - name: Check updater shell syntax
+        run: bash -n upload_assistant_update.sh
