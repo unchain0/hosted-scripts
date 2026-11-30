@@ -39,4 +39,8 @@ PY
     exit 1
 fi
 
-(cd "$UA_DIR" && UA_DATA_DIR="$UA_DATA_DIR" "$UA_DIR/.venv/bin/python" upload.py --help >/dev/null)
+if ! (cd "$UA_DIR" && UA_DATA_DIR="$UA_DATA_DIR" "$UA_DIR/.venv/bin/python" upload.py --help >/dev/null); then
+    git -C "$UA_DIR" reset --hard "$previous"
+    "$UA_DIR/.venv/bin/pip" install -r "$UA_DIR/requirements.txt"
+    exit 1
+fi

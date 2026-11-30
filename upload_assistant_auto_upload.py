@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import fcntl
+from contextlib import closing
 import ipaddress
 import json
 import os
@@ -89,7 +90,7 @@ def load_book_trackers(path: Path) -> list[str]:
 
 
 def _read_view_filters(path: Path, name: str) -> dict:
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5) as db:
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as db:
         rows = db.execute("SELECT filters FROM filter_views WHERE name = ?", (name,)).fetchall()
     if len(rows) != 1:
         raise RuntimeError(f"QuI view {name!r} is missing or ambiguous")
@@ -144,16 +145,23 @@ def qbit_json(base_url: str, path: str, timeout: int = 15) -> object:
         return json.load(response)
 
 
+def collect_tracker_urls(item: dict, rows: object) -> list[str]:
+    if not isinstance(rows, list):
+        raise RuntimeError("qBittorrent returned an unexpected tracker list")
+    urls = [str(item.get("tracker") or "")]
+    urls.extend(str(row.get("url") or "") for row in rows if isinstance(row, dict))
+    result = [url for url in urls if url]
+    if not result:
+        raise RuntimeError("qBittorrent returned no tracker URLs")
+    return result
+
+
 def tracker_urls(item: dict, base_url: str) -> list[str]:
     torrent_hash = str(item.get("hash") or "")
     if not HASH.fullmatch(torrent_hash):
         raise ValueError("qBittorrent returned an invalid torrent hash")
     rows = qbit_json(base_url, "/trackers?hash=" + urllib.parse.quote(torrent_hash), 10)
-    if not isinstance(rows, list):
-        raise RuntimeError("qBittorrent returned an unexpected tracker list")
-    urls = [str(item.get("tracker") or "")]
-    urls.extend(str(row.get("url") or "") for row in rows if isinstance(row, dict))
-    return [url for url in urls if url]
+    return collect_tracker_urls(item, rows)
 
 
 def basic_view_match(item: dict, view: dict) -> bool:
@@ -209,25 +217,76 @@ def run_command(args: list[str], log: Path, data_dir: Path, timeout: int = 1800)
             return 124
 
 
-def site_check_passed(log: Path, tracker: str) -> bool:
-    if not log.is_file():
-        return False
-    output = log.read_text(encoding="utf-8", errors="replace")
-    output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
-    return any(tracker.upper() in line.upper() and "NO POTENTIAL DUPES FOUND" in line.upper() for line in output.splitlines())
+def strip_terminal_sequences(text: str) -> str:
+    escape = "\x1b"
+    text = re.sub(escape + r"\[[0-?]*[ -/]*[@-~]", "", text)
+    return re.sub(escape + r"\].*?(?:\x07|" + escape + r"\\)", "", text, flags=re.DOTALL)
+
+
+def exact_ready_line(text: str, tracker: str) -> bool:
+    pattern = re.compile(rf"\s*{re.escape(tracker)}\s*:\s*no potential dupes found\.?\s*", re.IGNORECASE)
+    return any(pattern.fullmatch(line) for line in strip_terminal_sequences(text).splitlines())
+
+
+def tracker_auth_failure(text: str, tracker: str) -> bool:
+    tracker_name = re.compile(rf"(?<![A-Z0-9_]){re.escape(tracker)}(?![A-Z0-9_])", re.IGNORECASE)
+    auth_terms = ("401", "403", "unauthorized", "forbidden", "invalid api key")
+    return any(tracker_name.search(line) and any(term in line.lower() for term in auth_terms) for line in text.splitlines())
 
 
 def history_status(data_dir: Path, source: Path, tracker: str, site_check: bool) -> tuple[str, str] | None:
     database = data_dir / "data/upload_assistant.sqlite3"
     if not database.is_file():
         return None
-    with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5) as db:
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)) as db:
         row = db.execute(
             "SELECT ht.status, hi.infohash FROM history_items AS hi JOIN history_trackers AS ht ON ht.item_id=hi.id "
             "WHERE hi.path=? AND hi.site_check=? AND upper(ht.tracker)=? ORDER BY hi.id DESC LIMIT 1",
             (str(source), int(site_check), tracker.upper()),
         ).fetchone()
     return (str(row[0]), str(row[1] or "")) if row else None
+
+
+def site_check_text(log: Path) -> str:
+    if not log.is_file():
+        return ""
+    return strip_terminal_sequences(log.read_text(encoding="utf-8", errors="replace"))
+
+
+def terminal_site_check_result(status: str, text: str, tracker: str) -> str | None:
+    lower = text.lower()
+    if status in {"dupe", "banned"}:
+        return f"skipped:{status}"
+    if status == "failed":
+        if tracker_auth_failure(text, tracker):
+            return "failed:site-check-auth"
+        return "retry:site-check-failed"
+    if status == "skipped" and exact_ready_line(text, tracker):
+        return "ready"
+    if "skipped due to specific tracker conditions" in lower:
+        return "skipped:tracker-rules"
+    if "found potential dupes" in lower:
+        return "skipped:dupe"
+    return None
+
+
+def site_check_outcome(run_dir: Path, source: Path, tracker: str, log: Path) -> str:
+    result = history_status(run_dir, source, tracker, True)
+    if result is None:
+        return "retry:site-check-history"
+    terminal = terminal_site_check_result(result[0], site_check_text(log), tracker)
+    return terminal if terminal is not None else "retry:site-check-incomplete"
+
+
+def tracker_result_is_retryable(status: str) -> bool:
+    return status.startswith("retry:")
+
+
+def store_tracker_result(entry: dict, tracker: str, status: str) -> None:
+    if tracker_result_is_retryable(status):
+        entry.pop(tracker, None)
+    else:
+        entry[tracker] = status
 
 
 def scrub_run_credentials(data_dir: Path) -> None:
@@ -262,8 +321,8 @@ def prepare_run(run_dir: Path, user_data_dir: Path) -> Path:
 def run_site_check(source: Path, tracker: str, ua_dir: Path, run_dir: Path, log: Path) -> str:
     args = build_ua_args(ua_dir, source, tracker, site_check=True)
     if run_command(args, log, run_dir):
-        return "skipped:site-check-command"
-    return "ready" if site_check_passed(log, tracker) else "skipped:site-check-not-ready"
+        return "retry:site-check-command"
+    return site_check_outcome(run_dir, source, tracker, log)
 
 
 def verify_client(qbit: str, infohash: str, source: Path) -> bool:
@@ -396,7 +455,7 @@ def process_targets(torrent_hash: str, source: Path, entry: dict, state: dict, c
         except Exception as exc:
             status = "unknown:error"
             print(f"{torrent_hash} {tracker}: {type(exc).__name__}", file=sys.stderr)
-        entry[tracker] = status
+        store_tracker_result(entry, tracker, status)
         save_state(context.state_path, state)
         print(f"{torrent_hash} {tracker}: {status}")
 
